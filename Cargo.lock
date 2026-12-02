@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-builder"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "compact_str",
  "smallvec",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "compact_str",
@@ -3411,7 +3411,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-cubecl"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "approx",
  "bytemuck",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-gtil"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "approx",
  "rayon",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-harness"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "approx",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-lightgbm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "approx",
  "thiserror",
@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-py"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cubecl",
  "numpy",
@@ -3482,7 +3482,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-sklearn"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "approx",
  "thiserror",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "treelite-xgboost"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "approx",
  "serde",

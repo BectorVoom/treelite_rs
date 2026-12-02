@@ -1,1 +1,1 @@
-# treeline_rs
+# treelite_rs
