@@ -1,76 +1,95 @@
-//! Per-backend `ComputeClient<R>` construction with a typed device-absence skip
+//! Per-backend `Client` construction with a typed device-absence skip
 //! (D-05, RESEARCH Pattern 2).
 //!
-//! The CPU path constructs a client unconditionally (mirrors `lib.rs`'s
-//! `CpuRuntime::client(&Default::default())`). The GPU paths
-//! (`rocm`/`cuda`/`wgpu`, each behind its cargo feature) attempt the SAME
-//! uniform `R::client(&<R::Device>::default())` construction but map a
-//! construction failure on a missing device to a typed
-//! [`CubeclError::DeviceUnavailable`] — the caller (harness/report) branches on
-//! it as a SKIP, NEVER a silent CPU fallback.
+//! In cubecl 0.11, [`cubecl::Device`] probes hardware availability up front
+//! (`Device::cpu()`, `Device::rocm(0)`, `Device::cuda(0)`,
+//! `Device::wgpu(WgpuDeviceKind::default())`) and returns
+//! `Result<Device, cubecl::device::DeviceUnavailable>` without panicking when
+//! the driver or adapter is absent, then hands back a runtime-erased
+//! [`cubecl::client::Client`] via [`Device::client`].
 //!
-//! ## The A3 unknown (RESEARCH Open Question 1, Pitfall 1 — HIGH risk)
-//!
-//! cubecl 0.10's `Runtime::client(device) -> ComputeClient<R>` returns the
-//! client by value; there is no `Result`. Whether a missing HIP/CUDA device
-//! surfaces as a catchable Rust panic (trappable by [`std::panic::catch_unwind`])
-//! or as a hard FFI `abort()` from the C driver (below `catch_unwind`'s reach)
-//! is the single most important unknown gating every later backend
-//! registration. As the FIRST attempt this module wraps construction in
-//! `catch_unwind`; the `tests/device_absent.rs` spike RECORDS which behavior
-//! actually occurs on this NVIDIA-less box. If the driver hard-aborts, Plan 03
-//! MUST pre-probe device availability (a cubecl enumeration API confirmed via
-//! `cargo doc`) and never call `client()` for an absent backend.
+//! Each backend implements [`CubeclBackend`], mapping an absent device directly
+//! to [`CubeclError::DeviceUnavailable`] (a SKIP, NEVER a silent CPU fallback)
+//! and wrapping `Device::client()` in [`std::panic::catch_unwind`] so any
+//! lazy server-init panic is classified into either `DeviceUnavailable` (when
+//! matching a known absence signature) or [`CubeclError::ClientInit`] (for
+//! genuine driver/OOM/assertion faults).
 
 use crate::CubeclError;
-use cubecl::Runtime;
-use cubecl::client::ComputeClient;
+use cubecl::client::Client;
 
-/// Generic per-backend client constructor: builds a [`ComputeClient<R>`] from
-/// the runtime's default device, mapping a construction failure (e.g. no device
-/// present) to a typed [`CubeclError::DeviceUnavailable`] rather than a panic
-/// crossing the call boundary.
+/// Backend selector trait mapping a cubecl runtime marker (`CpuRuntime`,
+/// `HipRuntime`, `CudaRuntime`, `WgpuRuntime`) to its [`cubecl::Device`]
+/// probe and static backend name.
+pub trait CubeclBackend: 'static {
+    /// Static feature/backend tag (`"cpu"`, `"rocm"`, `"cuda"`, `"wgpu"`).
+    const BACKEND: &'static str;
+
+    /// Probe and resolve the default device for this backend.
+    fn device() -> Result<cubecl::Device, cubecl::device::DeviceUnavailable>;
+}
+
+impl CubeclBackend for cubecl::cpu::CpuRuntime {
+    const BACKEND: &'static str = "cpu";
+
+    fn device() -> Result<cubecl::Device, cubecl::device::DeviceUnavailable> {
+        cubecl::Device::cpu()
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl CubeclBackend for cubecl::hip::HipRuntime {
+    const BACKEND: &'static str = "rocm";
+
+    fn device() -> Result<cubecl::Device, cubecl::device::DeviceUnavailable> {
+        cubecl::Device::rocm(0)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl CubeclBackend for cubecl::cuda::CudaRuntime {
+    const BACKEND: &'static str = "cuda";
+
+    fn device() -> Result<cubecl::Device, cubecl::device::DeviceUnavailable> {
+        cubecl::Device::cuda(0)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl CubeclBackend for cubecl::wgpu::WgpuRuntime {
+    const BACKEND: &'static str = "wgpu";
+
+    fn device() -> Result<cubecl::Device, cubecl::device::DeviceUnavailable> {
+        cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default())
+    }
+}
+
+/// Generic per-backend client constructor: probes [`CubeclBackend::device`] and
+/// builds its [`Client`], mapping a missing device to
+/// [`CubeclError::DeviceUnavailable`] rather than a panic crossing the call
+/// boundary.
 ///
 /// `backend` is the static feature tag carried into the error (`"rocm"` /
 /// `"cuda"` / `"wgpu"` / `"cpu"`) so the caller knows which backend skipped.
-///
-/// As the FIRST attempt at device-absence handling this wraps construction in
-/// [`std::panic::catch_unwind`] (D-05). A Rust panic on a missing device is
-/// trapped and converted to the typed skip; a hard FFI `abort()` from the C
-/// driver is NOT trappable here — that case is what the Wave-0 spike confirms
-/// (see module docs / `tests/device_absent.rs`).
-pub fn client<R: Runtime>(backend: &'static str) -> Result<ComputeClient<R>, CubeclError>
-where
-    R::Device: Default,
-{
-    // `ComputeClient<R>` is not `UnwindSafe` in general; the construction only
-    // touches a freshly-defaulted device, so asserting unwind-safety here is
-    // sound (no shared mutable state can be observed in a torn state).
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        R::client(&<R::Device as Default>::default())
-    }))
-    .map_err(|payload| classify_client_panic(backend, payload))
+pub fn client<R: CubeclBackend>(backend: &'static str) -> Result<Client, CubeclError> {
+    let dev = R::device().map_err(|_| CubeclError::DeviceUnavailable { backend })?;
+    // `Client` is not `UnwindSafe` in general; construction only touches a
+    // freshly-resolved device, so asserting unwind-safety here is sound.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dev.client()))
+        .map_err(|payload| classify_client_panic(backend, payload))
 }
 
 /// Substrings that identify a *device-absent* construction panic (WR-01).
 ///
-/// The A3 spike established that a missing HIP/CUDA/wgpu device surfaces as a
-/// catchable Rust panic whose payload message reports the dlopen / driver-init /
-/// adapter-enumeration failure. We classify a trapped panic as the benign
-/// [`CubeclError::DeviceUnavailable`] skip ONLY when its message matches one of
-/// these known device-absence signatures; ANY other panic (a real driver fault,
-/// OOM, or an internal cubecl assertion) is preserved as a genuine
-/// [`CubeclError::ClientInit`] failure with its message carried in `detail`,
-/// rather than silently swallowed as a skip.
-///
-/// Conservative-by-design: matching is case-insensitive and substring-based so a
-/// minor driver wording change still classifies a true absence as a skip, while
-/// an unrelated fault — which will not contain any of these phrases — is
-/// surfaced. If a future runtime reports absence with wording absent from this
-/// list, it degrades to a (loud) `ClientInit` failure, never a false skip.
+/// Even though cubecl 0.11's `Device::{rocm,cuda,wgpu}` enumerates devices
+/// before `dev.client()`, lazy server initialization can still unwind if an
+/// enumerated adapter disappears or refuses acquisition. Matching remains
+/// conservative: any other panic is preserved as [`CubeclError::ClientInit`].
 const DEVICE_ABSENT_SIGNATURES: &[&str] = &[
-    // cubecl/HIP/CUDA dlopen failure when the driver shared object is missing.
+    // cubecl/HIP/CUDA dlopen or runtime-unavailable messages.
     "unable to dynamically load",
+    "hip runtime is unavailable",
+    "unable to acquire wgpu device",
     // generic "no device / no adapter present" phrasings across backends.
     "no device available",
     "no available device",
@@ -81,14 +100,6 @@ const DEVICE_ABSENT_SIGNATURES: &[&str] = &[
 ];
 
 /// Classify a trapped client-construction panic payload (WR-01).
-///
-/// Extracts the panic message (`String` then `&str` payloads), lower-cases it,
-/// and returns [`CubeclError::DeviceUnavailable`] only when it matches a known
-/// device-absence signature; otherwise returns [`CubeclError::ClientInit`] with
-/// the original message preserved in `detail` so a genuine init fault is never
-/// discarded. A non-string payload (neither `String` nor `&str`) cannot be a
-/// recognized absence signature, so it is conservatively treated as a real
-/// `ClientInit` fault with a marker detail rather than a silent skip.
 fn classify_client_panic(
     backend: &'static str,
     payload: Box<dyn std::any::Any + Send>,
@@ -119,33 +130,29 @@ fn classify_client_panic(
     }
 }
 
+/// CPU client. Always available when `cubecl/cpu` is linked.
+pub fn cpu_client() -> Client {
+    cubecl::Device::Cpu(Default::default()).client()
+}
+
 /// ROCm (AMD HIP) client. Returns [`CubeclError::DeviceUnavailable`] when no
 /// HIP device is present (the typed skip, D-05). Behind the `rocm` cargo
 /// feature, which forwards to `cubecl/rocm` → `cubecl/hip`.
 #[cfg(feature = "rocm")]
-pub fn rocm_client() -> Result<ComputeClient<cubecl::hip::HipRuntime>, CubeclError> {
+pub fn rocm_client() -> Result<Client, CubeclError> {
     client::<cubecl::hip::HipRuntime>("rocm")
 }
 
 /// CUDA client. Returns [`CubeclError::DeviceUnavailable`] when no CUDA device
 /// is present (the typed skip, D-05). Behind the `cuda` cargo feature.
-///
-/// On an NVIDIA-less box this is the device-ABSENT case the A3 spike exercises:
-/// the spike asserts this returns `Err(DeviceUnavailable)` rather than aborting
-/// the process.
 #[cfg(feature = "cuda")]
-pub fn cuda_client() -> Result<ComputeClient<cubecl::cuda::CudaRuntime>, CubeclError> {
+pub fn cuda_client() -> Result<Client, CubeclError> {
     client::<cubecl::cuda::CudaRuntime>("cuda")
 }
 
 /// wgpu client. Returns [`CubeclError::DeviceUnavailable`] when no compatible
 /// adapter is present (the typed skip, D-05). Behind the `wgpu` cargo feature.
-///
-/// `WgpuRuntime::Device` is `WgpuDevice`, whose `Default` is
-/// `WgpuDevice::DefaultDevice` (the "best available" adapter) — so the generic
-/// `<R::Device>::default()` path selects the default adapter uniformly with the
-/// other backends.
 #[cfg(feature = "wgpu")]
-pub fn wgpu_client() -> Result<ComputeClient<cubecl::wgpu::WgpuRuntime>, CubeclError> {
+pub fn wgpu_client() -> Result<Client, CubeclError> {
     client::<cubecl::wgpu::WgpuRuntime>("wgpu")
 }

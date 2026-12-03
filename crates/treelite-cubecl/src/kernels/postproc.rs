@@ -56,7 +56,7 @@ pub fn identity_multiclass<F: Float>(_alpha: F, v: F) -> F {
 /// intrinsic (Pitfall 1).
 #[cube]
 pub fn sigmoid<F: Float>(sigmoid_alpha: F, v: F) -> F {
-    F::new(1.0) / (F::new(1.0) + F::exp(-sigmoid_alpha * v))
+    F::new(1.0f32) / (F::new(1.0f32) + F::exp(-sigmoid_alpha * v))
 }
 
 /// `exponential` (`postprocessor.cc:39-42`): `exp(v)` in width `F`.
@@ -92,7 +92,7 @@ pub fn logarithm_one_plus_exp<F: Float>(v: F) -> F {
 pub fn signed_square<F: Float>(v: F) -> F {
     let sq = v * v;
     let mut out = sq;
-    if v < F::new(0.0) {
+    if v < F::new(0.0f32) {
         out = -sq;
     }
     out
@@ -102,9 +102,9 @@ pub fn signed_square<F: Float>(v: F) -> F {
 /// an if-STATEMENT assigning a `let mut` (never an if-expr value).
 #[cube]
 pub fn hinge<F: Float>(v: F) -> F {
-    let mut out = F::new(0.0);
-    if v > F::new(0.0) {
-        out = F::new(1.0);
+    let mut out = F::new(0.0f32);
+    if v > F::new(0.0f32) {
+        out = F::new(1.0f32);
     }
     out
 }
@@ -119,8 +119,8 @@ pub fn hinge<F: Float>(v: F) -> F {
 /// on `row` over `n` cells starting at `row_off` (the ragged-SoA offset). A
 /// `while` loop with a counter (no loop-skip keyword).
 #[cube]
-pub fn multiclass_ova<F: Float>(sigmoid_alpha: F, row: &mut Array<F>, row_off: u32, n: u32) {
-    let mut c: u32 = 0;
+pub fn multiclass_ova<F: Float>(sigmoid_alpha: F, row: &mut [F], row_off: u32, n: u32) {
+    let mut c = 0u32;
     while c < n {
         let idx = (row_off + c) as usize;
         row[idx] = sigmoid::<F>(sigmoid_alpha, row[idx]);
@@ -134,10 +134,10 @@ pub fn multiclass_ova<F: Float>(sigmoid_alpha: F, row: &mut Array<F>, row_off: u
 /// mixed-width split IS the 1e-5 contract (Pitfall 3) — NOT collapsed. An empty
 /// row (`n == 0`) is a no-op (the loops never execute).
 #[cube]
-pub fn softmax_f32(row: &mut Array<f32>, row_off: u32, n: u32) {
+pub fn softmax_f32(row: &mut [f32], row_off: u32, n: u32) {
     if n > 0 {
         let mut max_margin: f32 = row[row_off as usize];
-        let mut i: u32 = 1;
+        let mut i = 1u32;
         while i < n {
             let x = row[(row_off + i) as usize];
             if x > max_margin {
@@ -145,8 +145,8 @@ pub fn softmax_f32(row: &mut Array<f32>, row_off: u32, n: u32) {
             }
             i += 1;
         }
-        let mut norm_const: f64 = 0.0;
-        let mut j: u32 = 0;
+        let mut norm_const = 0.0f64;
+        let mut j = 0u32;
         while j < n {
             // t = exp(row[j] - max_margin) in f32; accumulate in f64.
             let t: f32 = f32::exp(row[(row_off + j) as usize] - max_margin);
@@ -156,7 +156,7 @@ pub fn softmax_f32(row: &mut Array<f32>, row_off: u32, n: u32) {
         }
         // divisor = static_cast<float>(norm_const); f32 /= f32.
         let divisor: f32 = f32::cast_from(norm_const);
-        let mut k: u32 = 0;
+        let mut k = 0u32;
         while k < n {
             row[(row_off + k) as usize] /= divisor;
             k += 1;
@@ -172,11 +172,11 @@ pub fn softmax_f32(row: &mut Array<f32>, row_off: u32, n: u32) {
 /// narrows to the f32 `t`, and the final divide is `f64 /= f32` (promoted back to
 /// f64). NOT collapsed to all-f32 or all-f64. Empty row (`n == 0`) is a no-op.
 #[cube]
-pub fn softmax_f64(row: &mut Array<f64>, row_off: u32, n: u32) {
+pub fn softmax_f64(row: &mut [f64], row_off: u32, n: u32) {
     if n > 0 {
         // float max_margin = row[0];  (f64 -> f32 narrow)
         let mut max_margin: f32 = f32::cast_from(row[row_off as usize]);
-        let mut i: u32 = 1;
+        let mut i = 1u32;
         while i < n {
             // Comparison promotes max_margin (f32) to f64; assignment narrows.
             if row[(row_off + i) as usize] > f64::cast_from(max_margin) {
@@ -184,8 +184,8 @@ pub fn softmax_f64(row: &mut Array<f64>, row_off: u32, n: u32) {
             }
             i += 1;
         }
-        let mut norm_const: f64 = 0.0;
-        let mut j: u32 = 0;
+        let mut norm_const = 0.0f64;
+        let mut j = 0u32;
         while j < n {
             // t = exp(row[j] - max_margin): f64 - f32 -> f64, exp in f64, narrow
             // the result to the f32 t.
@@ -197,7 +197,7 @@ pub fn softmax_f64(row: &mut Array<f64>, row_off: u32, n: u32) {
         }
         // static_cast<float>(norm_const), then f64 /= f32 (promoted back to f64).
         let divisor: f64 = f64::cast_from(f32::cast_from(norm_const));
-        let mut k: u32 = 0;
+        let mut k = 0u32;
         while k < n {
             row[(row_off + k) as usize] /= divisor;
             k += 1;
@@ -219,11 +219,11 @@ pub fn softmax_f64(row: &mut Array<f64>, row_off: u32, n: u32) {
 /// Float-scalar launch convention). One unit per element.
 #[cube(launch)]
 pub fn scalar_postproc<F: Float>(
-    input: &Array<F>,
-    output: &mut Array<F>,
-    alpha: &Array<F>,
-    ratio_c: &Array<F>,
-    ln2: &Array<F>,
+    input: &[F],
+    output: &mut [F],
+    alpha: &[F],
+    ratio_c: &[F],
+    ln2: &[F],
     which: u32,
     n: u32,
 ) {
@@ -261,7 +261,7 @@ pub fn scalar_postproc<F: Float>(
 
 /// Launch `multiclass_ova` over ONE row of `n` cells (single unit).
 #[cube(launch)]
-pub fn multiclass_ova_kernel<F: Float>(row: &mut Array<F>, alpha: &Array<F>, n: u32) {
+pub fn multiclass_ova_kernel<F: Float>(row: &mut [F], alpha: &[F], n: u32) {
     if ABSOLUTE_POS == 0 {
         multiclass_ova::<F>(alpha[0], row, 0, n);
     }
@@ -269,7 +269,7 @@ pub fn multiclass_ova_kernel<F: Float>(row: &mut Array<F>, alpha: &Array<F>, n: 
 
 /// Launch the `f32`-cell [`softmax_f32`] over ONE row of `n` cells (single unit).
 #[cube(launch)]
-pub fn softmax_f32_kernel(row: &mut Array<f32>, n: u32) {
+pub fn softmax_f32_kernel(row: &mut [f32], n: u32) {
     if ABSOLUTE_POS == 0 {
         softmax_f32(row, 0, n);
     }
@@ -277,7 +277,7 @@ pub fn softmax_f32_kernel(row: &mut Array<f32>, n: u32) {
 
 /// Launch the `f64`-cell [`softmax_f64`] over ONE row of `n` cells (single unit).
 #[cube(launch)]
-pub fn softmax_f64_kernel(row: &mut Array<f64>, n: u32) {
+pub fn softmax_f64_kernel(row: &mut [f64], n: u32) {
     if ABSOLUTE_POS == 0 {
         softmax_f64(row, 0, n);
     }

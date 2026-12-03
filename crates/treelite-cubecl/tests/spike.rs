@@ -35,11 +35,12 @@
 //! All four assumptions A1-A4 are retired by the passing asserts below.
 
 use approx::assert_abs_diff_eq;
-use cubecl::cpu::CpuRuntime;
+use cubecl::client::Client;
 use cubecl::prelude::*;
-use cubecl::{CubeCount, CubeDim, Runtime};
+use cubecl::{CubeCount, CubeDim};
 
 use treelite_core::{Model, ModelPreset, ModelVariant, Operator, Tree, TreeBuf, TreeNodeType};
+use treelite_cubecl::device::cpu_client;
 use treelite_cubecl::kernels::traversal::descend;
 use treelite_gtil::{Config, predict};
 
@@ -60,16 +61,16 @@ use treelite_gtil::{Config, predict};
 /// `concat[node_off[t] + nid]`.
 #[cube(launch)]
 fn predict_default_2tree<F: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<F>,
-    leaf_value: &Array<F>,
-    default_left: &Array<u32>,
-    node_off: &Array<u32>,
-    input: &Array<F>,
-    output: &mut Array<F>,
-    base_score: &Array<F>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[F],
+    leaf_value: &[F],
+    default_left: &[u32],
+    node_off: &[u32],
+    input: &[F],
+    output: &mut [F],
+    base_score: &[F],
     num_row: u32,
     num_tree: u32,
     num_feature: u32,
@@ -80,7 +81,7 @@ fn predict_default_2tree<F: Float>(
     if row < num_row {
         let row_off = row * num_feature;
         // Serial tree accumulation in tree_id order — do NOT parallelize.
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0f32);
         for tree_id in 0..num_tree {
             let base = node_off[tree_id as usize];
             let leaf = descend::<F, F>(
@@ -118,10 +119,10 @@ fn predict_default_2tree<F: Float>(
 /// `Array<F>` (an f32 model field cast to `F` at the divide site).
 #[cube(launch)]
 fn exp_standard_ratio_kernel<F: Float>(
-    input: &Array<F>,
-    output: &mut Array<F>,
-    ratio_c: &Array<F>,
-    ln2: &Array<F>,
+    input: &[F],
+    output: &mut [F],
+    ratio_c: &[F],
+    ln2: &[F],
     n: u32,
 ) {
     let i = ABSOLUTE_POS as u32;
@@ -139,21 +140,21 @@ fn exp_standard_ratio_kernel<F: Float>(
 /// `max_margin`, `t`, and the final divisor are f32. Confirms A2 — f64 cells +
 /// f32 locals coexist in one cubecl kernel on `CpuRuntime`.
 #[cube(launch)]
-fn softmax_f64_kernel(row: &mut Array<f64>, n: u32) {
+fn softmax_f64_kernel(row: &mut [f64], n: u32) {
     if ABSOLUTE_POS == 0 {
         // float max_margin = row[0];  (f64 -> f32 narrow)
         let mut max_margin: f32 = f32::cast_from(row[0]);
         // if (row[i] > max_margin) max_margin = row[i];
         // Comparison promotes max_margin (f32) to f64; assignment narrows to f32.
-        let mut i: u32 = 1;
+        let mut i = 1u32;
         while i < n {
             if row[i as usize] > f64::cast_from(max_margin) {
                 max_margin = f32::cast_from(row[i as usize]);
             }
             i += 1;
         }
-        let mut norm_const: f64 = 0.0;
-        let mut j: u32 = 0;
+        let mut norm_const = 0.0f64;
+        let mut j = 0u32;
         while j < n {
             // t = exp(row[j] - max_margin): f64 - f32 -> f64, exp in f64, narrow
             // the result to the f32 t.
@@ -164,7 +165,7 @@ fn softmax_f64_kernel(row: &mut Array<f64>, n: u32) {
         }
         // static_cast<float>(norm_const), then f64 /= f32 (promoted back to f64).
         let divisor: f64 = f64::cast_from(f32::cast_from(norm_const));
-        let mut k: u32 = 0;
+        let mut k = 0u32;
         while k < n {
             row[k as usize] /= divisor;
             k += 1;
@@ -268,7 +269,7 @@ fn spike_default_2tree_f32_and_f64_descend() {
     //   row0 = [0.0, 0.0] -> +1.0 + 2.0 + 0.5 = 3.5
     //   row1 = [1.0, 1.0] -> -1.0 - 3.0 + 0.5 = -3.5
     //   row2 = [0.0, 1.0] -> +1.0 - 3.0 + 0.5 = -1.5
-    let client = CpuRuntime::client(&Default::default());
+    let client = cpu_client();
 
     // ---- f32 path (retires the f32 leg) ----
     {
@@ -327,7 +328,7 @@ fn spike_default_2tree_f32_and_f64_descend() {
 /// (sidestepping the Float-scalar launch ambiguity).
 #[allow(clippy::too_many_arguments)]
 fn launch_default<F: Float + CubeElement + bytemuck::Pod>(
-    client: &cubecl::client::ComputeClient<CpuRuntime>,
+    client: &Client,
     cleft: &[i32],
     cright: &[i32],
     split_index: &[i32],
@@ -358,20 +359,20 @@ fn launch_default<F: Float + CubeElement + bytemuck::Pod>(
     let blocks = num_row.div_ceil(256) as u32;
     let cube_count = CubeCount::Static(blocks.max(1), 1, 1);
 
-    predict_default_2tree::launch::<F, CpuRuntime>(
+    predict_default_2tree::launch::<F>(
         client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(h_cleft.clone(), cleft.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_cright.clone(), cright.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_si.clone(), split_index.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_th.clone(), threshold.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_lv.clone(), leaf_value.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_dl.clone(), default_left.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_no.clone(), node_off.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_in.clone(), input.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_out.clone(), num_row) },
-        unsafe { ArrayArg::from_raw_parts(h_base.clone(), base_vec.len()) },
+        unsafe { BufferArg::from_raw_parts(h_cleft.clone(), cleft.len()) },
+        unsafe { BufferArg::from_raw_parts(h_cright.clone(), cright.len()) },
+        unsafe { BufferArg::from_raw_parts(h_si.clone(), split_index.len()) },
+        unsafe { BufferArg::from_raw_parts(h_th.clone(), threshold.len()) },
+        unsafe { BufferArg::from_raw_parts(h_lv.clone(), leaf_value.len()) },
+        unsafe { BufferArg::from_raw_parts(h_dl.clone(), default_left.len()) },
+        unsafe { BufferArg::from_raw_parts(h_no.clone(), node_off.len()) },
+        unsafe { BufferArg::from_raw_parts(h_in.clone(), input.len()) },
+        unsafe { BufferArg::from_raw_parts(h_out.clone(), num_row) },
+        unsafe { BufferArg::from_raw_parts(h_base.clone(), base_vec.len()) },
         num_row as u32,
         num_tree,
         num_feature as u32,
@@ -388,7 +389,7 @@ fn launch_default<F: Float + CubeElement + bytemuck::Pod>(
 #[test]
 fn spike_exp_standard_ratio_matches_scalar_twin() {
     use treelite_gtil::postprocessor::{exponential_standard_ratio, exponential_standard_ratio_f64};
-    let client = CpuRuntime::client(&Default::default());
+    let client = cpu_client();
     let ratio_c: f32 = 2.5;
 
     // f32 leg
@@ -402,14 +403,14 @@ fn spike_exp_standard_ratio_matches_scalar_twin() {
         let h_ln2 = client.create_from_slice(bytemuck::cast_slice(&ln2_vec));
         let cube_dim = CubeDim::new_1d(256);
         let cube_count = CubeCount::Static(input.len().div_ceil(256).max(1) as u32, 1, 1);
-        exp_standard_ratio_kernel::launch::<f32, CpuRuntime>(
+        exp_standard_ratio_kernel::launch::<f32>(
             &client,
             cube_count,
             cube_dim,
-            unsafe { ArrayArg::from_raw_parts(h_in.clone(), input.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_out.clone(), input.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_rc.clone(), ratio_vec.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_ln2.clone(), ln2_vec.len()) },
+            unsafe { BufferArg::from_raw_parts(h_in.clone(), input.len()) },
+            unsafe { BufferArg::from_raw_parts(h_out.clone(), input.len()) },
+            unsafe { BufferArg::from_raw_parts(h_rc.clone(), ratio_vec.len()) },
+            unsafe { BufferArg::from_raw_parts(h_ln2.clone(), ln2_vec.len()) },
             input.len() as u32,
         );
         let bytes = client.read_one_unchecked(h_out);
@@ -431,14 +432,14 @@ fn spike_exp_standard_ratio_matches_scalar_twin() {
         let h_ln2 = client.create_from_slice(bytemuck::cast_slice(&ln2_vec));
         let cube_dim = CubeDim::new_1d(256);
         let cube_count = CubeCount::Static(input.len().div_ceil(256).max(1) as u32, 1, 1);
-        exp_standard_ratio_kernel::launch::<f64, CpuRuntime>(
+        exp_standard_ratio_kernel::launch::<f64>(
             &client,
             cube_count,
             cube_dim,
-            unsafe { ArrayArg::from_raw_parts(h_in.clone(), input.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_out.clone(), input.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_rc.clone(), ratio_vec.len()) },
-            unsafe { ArrayArg::from_raw_parts(h_ln2.clone(), ln2_vec.len()) },
+            unsafe { BufferArg::from_raw_parts(h_in.clone(), input.len()) },
+            unsafe { BufferArg::from_raw_parts(h_out.clone(), input.len()) },
+            unsafe { BufferArg::from_raw_parts(h_rc.clone(), ratio_vec.len()) },
+            unsafe { BufferArg::from_raw_parts(h_ln2.clone(), ln2_vec.len()) },
             input.len() as u32,
         );
         let bytes = client.read_one_unchecked(h_out);
@@ -457,7 +458,7 @@ fn spike_exp_standard_ratio_matches_scalar_twin() {
 #[test]
 fn spike_softmax_f64_matches_scalar_twin() {
     use treelite_gtil::postprocessor::softmax_f64;
-    let client = CpuRuntime::client(&Default::default());
+    let client = cpu_client();
 
     // 3-class margins with a large spread to exercise the mixed-width cast order.
     let row: Vec<f64> = vec![12.5, -3.0, 7.25];
@@ -466,11 +467,11 @@ fn spike_softmax_f64_matches_scalar_twin() {
     let h_row = client.create_from_slice(bytemuck::cast_slice(&row));
     let cube_dim = CubeDim::new_1d(1);
     let cube_count = CubeCount::Static(1, 1, 1);
-    softmax_f64_kernel::launch::<CpuRuntime>(
+    softmax_f64_kernel::launch(
         &client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(h_row.clone(), row.len()) },
+        unsafe { BufferArg::from_raw_parts(h_row.clone(), row.len()) },
         n,
     );
     let bytes = client.read_one_unchecked(h_row);

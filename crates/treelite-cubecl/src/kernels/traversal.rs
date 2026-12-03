@@ -61,16 +61,16 @@ use cubecl::prelude::*;
 /// order-preserving, so the spike/predict_kinds/determinism behavior is unchanged.
 #[cube]
 pub fn descend<F: Float, T: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<T>,
-    default_left: &Array<u32>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[T],
+    default_left: &[u32],
     base: u32,
     row_off: u32,
-    input: &Array<F>,
+    input: &[F],
 ) -> u32 {
-    let mut nid: u32 = 0;
+    let mut nid = 0u32;
     // Break-free bounded descent. `cleft[base + nid] != -1` is the
     // `!tree.is_leaf(nid)` loop guard. No early-exit/loop-skip keyword — every
     // iteration assigns `nid` exactly once.

@@ -15,10 +15,10 @@
 //!   typed `CubeclError` BEFORE any `client.create` (T-06-06 — no OOB device
 //!   write).
 
-use cubecl::cpu::CpuRuntime;
-use cubecl::prelude::*;
+use cubecl::client::Client;
 
 use treelite_core::{ModelPreset, Operator, Tree, TreeBuf, TreeNodeType};
+use treelite_cubecl::device::cpu_client;
 use treelite_cubecl::error::CubeclError;
 use treelite_cubecl::upload::{concat_columns, upload_forest, validate_shape};
 
@@ -44,7 +44,7 @@ fn split_tree<T: Copy + Default>(feature: i32, threshold: T, left_leaf: T, right
 
 /// Read a device handle back as a typed `Vec` via `bytemuck::cast_slice`.
 fn read_back<T: bytemuck::Pod>(
-    client: &cubecl::client::ComputeClient<CpuRuntime>,
+    client: &Client,
     handle: cubecl::server::Handle,
 ) -> Vec<T> {
     let bytes = client.read_one_unchecked(handle);
@@ -53,7 +53,7 @@ fn read_back<T: bytemuck::Pod>(
 
 #[test]
 fn upload_ragged_soa_roundtrip() {
-    let client = CpuRuntime::client(&Default::default());
+    let client = cpu_client();
 
     // A 3-tree forest on features {0, 1, 0}. Each tree has 3 nodes, so the
     // concatenated node columns are length 9 and the prefix sum is [0,3,6,9].
@@ -85,7 +85,7 @@ fn upload_ragged_soa_roundtrip() {
     let num_feature = 2i32;
     let num_row = 4usize;
     let data_len = num_row * num_feature as usize;
-    let up = upload_forest::<CpuRuntime, f32>(
+    let up = upload_forest::<f32>(
         &client, &preset, num_feature, num_row, data_len, 1, 1, &[1], &[-1], &[-1],
     )
     .expect("well-formed forest uploads");
@@ -125,8 +125,8 @@ fn upload_rejects_bad_split_index_before_device_op() {
     // upload_forest surfaces the same typed error (no device op). `UploadedForest`
     // holds device `Handle`s (not `Debug`), so match the Result directly rather
     // than via `expect_err` (which needs `T: Debug`).
-    let client = CpuRuntime::client(&Default::default());
-    match upload_forest::<CpuRuntime, f32>(&client, &preset, 2, 1, 2, 1, 1, &[1], &[-1], &[-1]) {
+    let client = cpu_client();
+    match upload_forest::<f32>(&client, &preset, 2, 1, 2, 1, 1, &[1], &[-1], &[-1]) {
         Err(CubeclError::FeatureIndexOutOfBounds { .. }) => {}
         Err(other) => panic!("expected FeatureIndexOutOfBounds, got {other:?}"),
         Ok(_) => panic!("upload must reject the malformed model before any client.create"),

@@ -23,7 +23,7 @@ anyhow = "1.0.102"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 approx = "0.5.1"
-cubecl = { version = "0.10.0", features = ["cpu"] }
+cubecl = { version = "0.11.4", features = ["cpu"] }
 bytemuck = { version = "1", features = ["derive"] }
 # Phase 9 memory-efficiency hardening (MEM-02/MEM-03). All pinned to the exact
 # versions verified in 09-RESEARCH §Package Legitimacy Audit (all Approved).

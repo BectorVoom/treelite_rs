@@ -16,11 +16,13 @@
 //! (`--ignored`) times staged-vs-production on CPU, and on ROCm when built
 //! `--features rocm`.
 
-use cubecl::Runtime;
+use cubecl::client::Client;
 use cubecl::cpu::CpuRuntime;
 use cubecl::prelude::*;
 
 use treelite_core::{Model, ModelPreset, ModelVariant, Operator, Tree, TreeBuf, TreeNodeType};
+use treelite_cubecl::CubeclBackend;
+use treelite_cubecl::device::cpu_client;
 use treelite_cubecl::upload;
 use treelite_gtil::{Config, PredictKind};
 
@@ -35,15 +37,15 @@ use treelite_gtil::{Config, PredictKind};
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn predict_staged<F: Float, T: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<T>,
-    default_left: &Array<u32>,
-    leaf_value: &Array<T>,
-    node_off: &Array<u32>,
-    input: &Array<F>,
-    output: &mut Array<F>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[T],
+    default_left: &[u32],
+    leaf_value: &[T],
+    node_off: &[u32],
+    input: &[F],
+    output: &mut [F],
     num_row: u32,
     num_tree: u32,
     #[comptime] num_feature: u32,
@@ -51,7 +53,7 @@ pub fn predict_staged<F: Float, T: Float>(
 ) {
     // Static shared-memory tile: tile rows × num_feature elements (comptime).
     let smem_len = comptime!(tile as usize * num_feature as usize);
-    let mut feat = SharedMemory::<F>::new(smem_len);
+    let mut feat = Shared::<[F]>::new_slice(smem_len);
 
     let t = UNIT_POS_X;
     let tile_row_base = CUBE_POS_X * tile;
@@ -67,7 +69,7 @@ pub fn predict_staged<F: Float, T: Float>(
         if grow < num_row {
             feat[e as usize] = input[(grow * num_feature + feat_idx) as usize];
         } else {
-            feat[e as usize] = F::new(0.0);
+            feat[e as usize] = F::new(0.0f32);
         }
         e += CUBE_DIM_X;
     }
@@ -77,10 +79,10 @@ pub fn predict_staged<F: Float, T: Float>(
     let row = tile_row_base + t;
     if row < num_row {
         let smem_row = t * num_feature;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0f32);
         for tree_id in 0..num_tree {
             let base = node_off[tree_id as usize];
-            let mut nid: u32 = 0;
+            let mut nid = 0u32;
             while cleft[(base + nid) as usize] != -1i32 {
                 let idx = (base + nid) as usize;
                 let fi = split_index[idx];
@@ -103,22 +105,19 @@ pub fn predict_staged<F: Float, T: Float>(
     }
 }
 
-/// Host launcher (generic over runtime). Uploads the forest, launches the staged
-/// kernel with `cube_dim = tile`, reads back. Single-cell scalar-leaf Raw only.
+/// Host launcher. Uploads the forest, launches the staged kernel with
+/// `cube_dim = tile`, reads back. Single-cell scalar-leaf Raw only.
 #[allow(clippy::too_many_arguments)]
-fn run_staged<R: Runtime>(
-    client: &cubecl::client::ComputeClient<R>,
+fn run_staged(
+    client: &Client,
     preset: &ModelPreset<f32>,
     num_feature: u32,
     data: &[f32],
     num_row: usize,
     tile: u32,
-) -> Vec<f32>
-where
-    R::Device: Default,
-{
+) -> Vec<f32> {
     // LeafId-style upload: no leaf-vector broadcast span needed.
-    let forest = upload::upload_forest::<R, f32>(
+    let forest = upload::upload_forest::<f32>(
         client,
         preset,
         num_feature as i32,
@@ -141,19 +140,19 @@ where
     let cube_dim = CubeDim::new_1d(tile);
     let cube_count = CubeCount::Static((num_row as u32).div_ceil(tile).max(1), 1, 1);
 
-    predict_staged::launch::<f32, f32, R>(
+    predict_staged::launch::<f32, f32>(
         client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_in.clone(), data.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_out.clone(), zero_out.len()) },
+        unsafe { BufferArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_in.clone(), data.len()) },
+        unsafe { BufferArg::from_raw_parts(h_out.clone(), zero_out.len()) },
         num_row as u32,
         num_tree as u32,
         num_feature,
@@ -244,13 +243,10 @@ fn preset_of(model: &Model) -> &ModelPreset<f32> {
 // ---------------------------------------------------------------------------
 
 /// Returns (max |delta| vs scalar, #bit-mismatches vs production cubecl).
-fn check_correctness<R: Runtime>(
+fn check_correctness(
     label: &str,
-    client: &cubecl::client::ComputeClient<R>,
-) -> (f64, usize)
-where
-    R::Device: Default,
-{
+    client: &Client,
+) -> (f64, usize) {
     let num_feature = 16usize;
     let tile = 64u32;
     // num_row deliberately NOT a multiple of tile to exercise the partial tile.
@@ -262,7 +258,7 @@ where
     let cfg = Config { kind: PredictKind::Raw, nthread: 0 };
 
     let staged =
-        run_staged::<R>(client, preset_of(&model), num_feature as u32, &data, num_row, tile);
+        run_staged(client, preset_of(&model), num_feature as u32, &data, num_row, tile);
     let scalar = treelite_gtil::predict::<f32>(&model, &data, num_row, &cfg).expect("scalar");
     let prod = treelite_cubecl::predict_cpu::<f32>(&model, &data, num_row, &cfg).expect("prod");
 
@@ -284,8 +280,8 @@ fn spike_shared_mem_correctness() {
     // CPU runtime: report only. The cubecl CPU runtime does not provide true
     // per-cube SharedMemory + sync_cube semantics across units, so this is
     // informational, not a gate (the real target is the GPU).
-    let cpu = CpuRuntime::client(&Default::default());
-    let (cpu_delta, cpu_mm) = check_correctness::<CpuRuntime>("cpu", &cpu);
+    let cpu = cpu_client();
+    let (cpu_delta, cpu_mm) = check_correctness("cpu", &cpu);
     if cpu_delta >= 1e-5 {
         eprintln!("[cpu] NOTE: shared-memory staging not faithfully emulated on the CPU runtime (expected); see GPU gate.");
     }
@@ -296,7 +292,7 @@ fn spike_shared_mem_correctness() {
     {
         match treelite_cubecl::device::client::<cubecl::hip::HipRuntime>("rocm") {
             Ok(gpu) => {
-                let (delta, mm) = check_correctness::<cubecl::hip::HipRuntime>("rocm", &gpu);
+                let (delta, mm) = check_correctness("rocm", &gpu);
                 assert!(delta < 1e-5, "staged kernel diverged from scalar on ROCm");
                 assert_eq!(mm, 0, "staged kernel must be bit-identical to production on ROCm");
             }
@@ -325,10 +321,7 @@ where
     best * 1e3
 }
 
-fn bench_backend<R: Runtime>(label: &str, client: &cubecl::client::ComputeClient<R>)
-where
-    R::Device: Default,
-{
+fn bench_backend<R: CubeclBackend>(label: &str, client: &Client) {
     let configs = [
         ("descent-heavy", 12u32, 64usize, 32usize, 100_000usize, 128u32),
         ("per-row-overhead", 2, 8, 16, 1_000_000, 256),
@@ -342,7 +335,7 @@ where
         let cfg = Config { kind: PredictKind::Raw, nthread: 0 };
 
         let staged_ms = best_ms(8, || {
-            run_staged::<R>(client, preset_of(&model), num_feature as u32, &data, num_row, tile)
+            run_staged(client, preset_of(&model), num_feature as u32, &data, num_row, tile)
         });
         let prod_ms = best_ms(8, || {
             treelite_cubecl::predict::<R, f32>(&model, &data, num_row, &cfg).expect("prod")
@@ -361,7 +354,7 @@ where
 #[ignore]
 fn spike_shared_mem_bench() {
     eprintln!("============ SHARED-MEM STAGING SPIKE ============");
-    let cpu = CpuRuntime::client(&Default::default());
+    let cpu = cpu_client();
     bench_backend::<CpuRuntime>("cpu", &cpu);
 
     #[cfg(feature = "rocm")]

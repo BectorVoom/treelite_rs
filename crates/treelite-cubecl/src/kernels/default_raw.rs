@@ -52,24 +52,24 @@ use crate::kernels::traversal::descend;
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn predict_default_raw<F: Float, T: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<T>,
-    leaf_value: &Array<T>,
-    leaf_vector: &Array<T>,
-    leaf_vector_begin: &Array<u32>,
-    leaf_vector_end: &Array<u32>,
-    default_left: &Array<u32>,
-    node_off: &Array<u32>,
-    leafvec_off: &Array<u32>,
-    target_id: &Array<i32>,
-    class_id: &Array<i32>,
-    num_class: &Array<i32>,
-    base_scores: &Array<f64>,
-    average_factor: &Array<f64>,
-    input: &Array<F>,
-    output: &mut Array<F>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[T],
+    leaf_value: &[T],
+    leaf_vector: &[T],
+    leaf_vector_begin: &[u32],
+    leaf_vector_end: &[u32],
+    default_left: &[u32],
+    node_off: &[u32],
+    leafvec_off: &[u32],
+    target_id: &[i32],
+    class_id: &[i32],
+    num_class: &[i32],
+    base_scores: &[f64],
+    average_factor: &[f64],
+    input: &[F],
+    output: &mut [F],
     num_row: u32,
     num_tree: u32,
     num_target: u32,
@@ -89,11 +89,11 @@ pub fn predict_default_raw<F: Float, T: Float>(
         // JIT time (manual: comptime_specialization.md) — same F::new(0.0) write,
         // byte-identical to one iteration of the general loop.
         if single_cell {
-            output[row_base as usize] = F::new(0.0);
+            output[row_base as usize] = F::new(0.0f32);
         } else {
-            let mut z: u32 = 0;
+            let mut z = 0u32;
             while z < cells_per_row {
-                output[(row_base + z) as usize] = F::new(0.0);
+                output[(row_base + z) as usize] = F::new(0.0f32);
                 z += 1;
             }
         }
@@ -123,10 +123,10 @@ pub fn predict_default_raw<F: Float, T: Float>(
                 // ---- OutputLeafVector (predict.cc:174-216) ----
                 if tid == -1i32 && cid == -1i32 {
                     // leaf is (num_target, max_num_class): broadcast across cells.
-                    let mut t: u32 = 0;
+                    let mut t = 0u32;
                     while t < num_target {
                         let nc = num_class[t as usize] as u32;
-                        let mut c: u32 = 0;
+                        let mut c = 0u32;
                         while c < nc {
                             let li = t * max_num_class + c;
                             let cell = row_base + t * max_num_class + c;
@@ -139,7 +139,7 @@ pub fn predict_default_raw<F: Float, T: Float>(
                 } else {
                     if tid == -1i32 {
                         // leaf is (num_target, 1); route into class_id.
-                        let mut t: u32 = 0;
+                        let mut t = 0u32;
                         while t < num_target {
                             let cell = row_base + t * max_num_class + cid as u32;
                             let v = F::cast_from(leaf_vector[(lv_base + t) as usize]);
@@ -150,7 +150,7 @@ pub fn predict_default_raw<F: Float, T: Float>(
                         if cid == -1i32 {
                             // leaf is (1, max_num_class); route into target_id.
                             let nc = num_class[tid as usize] as u32;
-                            let mut c: u32 = 0;
+                            let mut c = 0u32;
                             while c < nc {
                                 let cell = row_base + tid as u32 * max_num_class + c;
                                 let v = F::cast_from(leaf_vector[(lv_base + c) as usize]);
@@ -185,10 +185,10 @@ pub fn predict_default_raw<F: Float, T: Float>(
                 output[row_base as usize] /= F::cast_from(factor);
             }
         } else {
-            let mut t: u32 = 0;
+            let mut t = 0u32;
             while t < num_target {
                 let nc = num_class[t as usize] as u32;
-                let mut c: u32 = 0;
+                let mut c = 0u32;
                 while c < nc {
                     let li = t * max_num_class + c;
                     let factor = average_factor[li as usize];
@@ -214,10 +214,10 @@ pub fn predict_default_raw<F: Float, T: Float>(
             let acc = f64::cast_from(output[row_base as usize]) + base_scores[0];
             output[row_base as usize] = F::cast_from(acc);
         } else {
-            let mut t2: u32 = 0;
+            let mut t2 = 0u32;
             while t2 < num_target {
                 let nc = num_class[t2 as usize] as u32;
-                let mut c: u32 = 0;
+                let mut c = 0u32;
                 while c < nc {
                     let li = t2 * max_num_class + c;
                     let cell = row_base + li;

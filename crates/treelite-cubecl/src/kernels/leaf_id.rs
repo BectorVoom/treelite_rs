@@ -28,14 +28,14 @@ use crate::kernels::traversal::descend;
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn predict_leaf_id<F: Float, T: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<T>,
-    default_left: &Array<u32>,
-    node_off: &Array<u32>,
-    input: &Array<F>,
-    output: &mut Array<F>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[T],
+    default_left: &[u32],
+    node_off: &[u32],
+    input: &[F],
+    output: &mut [F],
     num_row: u32,
     num_tree: u32,
     num_feature: u32,

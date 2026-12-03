@@ -32,10 +32,9 @@
 //! BEFORE any device op — never an out-of-bounds device write (T-06-06,
 //! mirroring `treelite_gtil::predict`'s up-front validation, lib.rs:902-926).
 //
-// cubecl 0.10.0 API: upload=ComputeClient::create_from_slice(&[u8]) -> Handle (zero-copy SoA, cubecl-runtime client.rs:265; create(Bytes) at :282 is the owned variant). The Wave-1 spike retired this against the read-back via client.read_one_unchecked + bytemuck::cast_slice.
+// cubecl 0.11.4 API: upload=Client::create_from_slice(&[u8]) -> Handle (zero-copy SoA; create(Bytes) is the owned variant). Read-back via client.read_one / client.read_one_unchecked + bytemuck::cast_slice.
 
-use cubecl::client::ComputeClient;
-use cubecl::prelude::*;
+use cubecl::client::Client;
 
 use treelite_core::{ModelPreset, Tree};
 
@@ -48,9 +47,9 @@ use crate::error::CubeclError;
 /// column), never one allocated separately for each tree (SC3). The offset
 /// vectors
 /// are kept host-side (they are tiny and the kernel reads them as their own
-/// uploaded `Array<u32>` — uploaded by the caller alongside the columns, or via
+/// uploaded `&[u32]` — uploaded by the caller alongside the columns, or via
 /// [`UploadedForest::node_off`] / [`UploadedForest::leafvec_off`]).
-pub struct UploadedForest<R: Runtime> {
+pub struct UploadedForest {
     /// `cleft` concatenated across the forest (one `i32` handle).
     pub cleft: cubecl::server::Handle,
     /// `cright` concatenated across the forest (one `i32` handle).
@@ -74,7 +73,7 @@ pub struct UploadedForest<R: Runtime> {
     pub node_type: cubecl::server::Handle,
 
     /// Element count of each concatenated NODE column (`sum(num_nodes)`); the
-    /// length to pass to `ArrayArg::from_raw_parts` for the node columns.
+    /// length to pass to `BufferArg::from_raw_parts` for the node columns.
     pub num_nodes_total: usize,
     /// Element count of the concatenated leaf-vector value column
     /// (`sum(leaf_vector.len())`).
@@ -87,19 +86,17 @@ pub struct UploadedForest<R: Runtime> {
     pub tree_node_offset: Vec<u32>,
     /// Prefix sum over per-tree leaf-vector lengths (length `num_tree + 1`).
     pub tree_leafvec_offset: Vec<u32>,
-
-    _runtime: core::marker::PhantomData<R>,
 }
 
-impl<R: Runtime> UploadedForest<R> {
+impl UploadedForest {
     /// Upload `tree_node_offset` as its own `u32` device handle (the kernel reads
-    /// it as `Array<u32>`).
-    pub fn node_off(&self, client: &ComputeClient<R>) -> cubecl::server::Handle {
+    /// it as `&[u32]`).
+    pub fn node_off(&self, client: &Client) -> cubecl::server::Handle {
         client.create_from_slice(bytemuck::cast_slice(&self.tree_node_offset))
     }
 
     /// Upload `tree_leafvec_offset` as its own `u32` device handle.
-    pub fn leafvec_off(&self, client: &ComputeClient<R>) -> cubecl::server::Handle {
+    pub fn leafvec_off(&self, client: &Client) -> cubecl::server::Handle {
         client.create_from_slice(bytemuck::cast_slice(&self.tree_leafvec_offset))
     }
 }
@@ -406,8 +403,8 @@ pub fn validate_leaf_vectors<F: Copy>(
 /// passes empty `target_id` / `class_id` slices and only the `[begin, end)`
 /// bound applies.
 #[allow(clippy::too_many_arguments)]
-pub fn upload_forest<R: Runtime, F: Copy + bytemuck::Pod>(
-    client: &ComputeClient<R>,
+pub fn upload_forest<F: Copy + bytemuck::Pod>(
+    client: &Client,
     preset: &ModelPreset<F>,
     num_feature: i32,
     num_row: usize,
@@ -417,7 +414,7 @@ pub fn upload_forest<R: Runtime, F: Copy + bytemuck::Pod>(
     num_class: &[i32],
     target_id: &[i32],
     class_id: &[i32],
-) -> Result<UploadedForest<R>, CubeclError> {
+) -> Result<UploadedForest, CubeclError> {
     let cols = concat_columns(preset);
     // VALIDATE BEFORE ANY DEVICE OP (no OOB device write on a malformed model).
     validate_shape(num_feature, num_row, data_len, &cols)?;
@@ -443,6 +440,5 @@ pub fn upload_forest<R: Runtime, F: Copy + bytemuck::Pod>(
         num_leafvec_total,
         tree_node_offset: cols.tree_node_offset,
         tree_leafvec_offset: cols.tree_leafvec_offset,
-        _runtime: core::marker::PhantomData,
     })
 }

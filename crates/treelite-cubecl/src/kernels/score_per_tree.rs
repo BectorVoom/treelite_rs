@@ -32,19 +32,19 @@ use crate::kernels::traversal::descend;
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn predict_score_per_tree<F: Float, T: Float>(
-    cleft: &Array<i32>,
-    cright: &Array<i32>,
-    split_index: &Array<i32>,
-    threshold: &Array<T>,
-    leaf_value: &Array<T>,
-    leaf_vector: &Array<T>,
-    leaf_vector_begin: &Array<u32>,
-    leaf_vector_end: &Array<u32>,
-    default_left: &Array<u32>,
-    node_off: &Array<u32>,
-    leafvec_off: &Array<u32>,
-    input: &Array<F>,
-    output: &mut Array<F>,
+    cleft: &[i32],
+    cright: &[i32],
+    split_index: &[i32],
+    threshold: &[T],
+    leaf_value: &[T],
+    leaf_vector: &[T],
+    leaf_vector_begin: &[u32],
+    leaf_vector_end: &[u32],
+    default_left: &[u32],
+    node_off: &[u32],
+    leafvec_off: &[u32],
+    input: &[F],
+    output: &mut [F],
     num_row: u32,
     num_tree: u32,
     lvs: u32,
@@ -73,7 +73,7 @@ pub fn predict_score_per_tree<F: Float, T: Float>(
                 // lvs (the per-tree output slot width).
                 let lv_base = leafvec_off[tree_id as usize] + lvb;
                 let count = lve - lvb;
-                let mut i: u32 = 0;
+                let mut i = 0u32;
                 while i < count {
                     if i < lvs {
                         output[(slot + i) as usize] =

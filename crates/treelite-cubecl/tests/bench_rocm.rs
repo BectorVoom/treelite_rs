@@ -22,12 +22,11 @@
 
 use std::time::Instant;
 
-use cubecl::Runtime;
 use cubecl::cpu::CpuRuntime;
 use cubecl::hip::HipRuntime;
 
 use treelite_core::{Model, ModelPreset, ModelVariant, Operator, Tree, TreeBuf, TreeNodeType};
-use treelite_cubecl::{CubeclError, predict};
+use treelite_cubecl::{CubeclBackend, CubeclError, predict};
 use treelite_gtil::{Config, PredictKind};
 
 /// Perfect binary tree of the given depth; internal nodes split kLT on a
@@ -99,16 +98,13 @@ fn make_input(num_row: usize, num_feature: usize) -> Vec<f32> {
 }
 
 /// Time `predict::<R, f32>` over a warmed workload; returns (best_ms, output).
-fn time_predict<R: Runtime>(
+fn time_predict<R: CubeclBackend>(
     model: &Model,
     data: &[f32],
     num_row: usize,
     cfg: &Config,
     iters: usize,
-) -> Result<(f64, Vec<f32>), CubeclError>
-where
-    R::Device: Default,
-{
+) -> Result<(f64, Vec<f32>), CubeclError> {
     // Warm-up: JIT-compile the kernel + init driver/alloc pools (excluded).
     let warm = predict::<R, f32>(model, data, num_row, cfg)?;
     let mut best = f64::INFINITY;

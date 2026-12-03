@@ -32,11 +32,13 @@ pub mod upload;
 /// The `#[cube(launch)]` traversal + postprocessor kernels (Wave 3).
 pub mod kernels;
 
+pub use device::CubeclBackend;
 pub use error::CubeclError;
 
+use cubecl::client::Client;
 use cubecl::cpu::CpuRuntime;
 use cubecl::prelude::*;
-use cubecl::{CubeCount, CubeDim, Runtime};
+use cubecl::{CubeCount, CubeDim};
 
 use treelite_core::{Model, ModelVariant};
 use treelite_gtil::{Config, PredictKind, postprocessor};
@@ -303,15 +305,12 @@ pub fn model_routes_to_scalar_fallback(model: &Model) -> bool {
 ///    apply the postprocessor. `upload_forest` validates `num_feature` /
 ///    `num_row` / `data.len()` / per-node `split_index` bounds BEFORE any device
 ///    write (T-06-09; no OOB device write).
-pub fn predict<R: Runtime, F: PredictCpuElem>(
+pub fn predict<R: CubeclBackend, F: PredictCpuElem>(
     model: &Model,
     data: &[F],
     num_row: usize,
     cfg: &Config,
-) -> Result<Vec<F>, CubeclError>
-where
-    R::Device: Default,
-{
+) -> Result<Vec<F>, CubeclError> {
     // ---- Whole-model scalar fallback gate (D-02 / Open Q1 + CR-01) ----
     // Checked BEFORE any device op so a categorical / non-kLT model never reaches
     // the numerical-only kLT kernels — AND so a fallback-routed model on a
@@ -326,17 +325,15 @@ where
 
     // Construct the selected runtime's client. A missing device crosses back as
     // the typed `CubeclError::DeviceUnavailable` skip (D-05) and PROPAGATES via
-    // `?` — there is NO silent CPU fallback (D-09). The backend tag carried into
-    // the skip is the runtime's type name so the caller knows which backend
-    // skipped on the generic path (CpuRuntime always succeeds via the shim).
-    let client = crate::device::client::<R>(std::any::type_name::<R>())?;
+    // `?` — there is NO silent CPU fallback (D-09).
+    let client = crate::device::client::<R>(R::BACKEND)?;
 
     match cfg.kind {
         PredictKind::Default | PredictKind::Raw => {
-            launch_default_raw::<R, F>(&client, model, data, num_row, cfg)
+            launch_default_raw::<F>(&client, model, data, num_row, cfg)
         }
-        PredictKind::LeafId => launch_leaf_id::<R, F>(&client, model, data, num_row),
-        PredictKind::ScorePerTree => launch_score_per_tree::<R, F>(&client, model, data, num_row),
+        PredictKind::LeafId => launch_leaf_id::<F>(&client, model, data, num_row),
+        PredictKind::ScorePerTree => launch_score_per_tree::<F>(&client, model, data, num_row),
     }
 }
 
@@ -372,8 +369,8 @@ where
 
 /// `Default`/`Raw` launch path: upload forest + routing/averaging columns, launch
 /// `predict_default_raw`, read back, and (for `Default`) apply the postprocessor.
-fn launch_default_raw<R: Runtime, F: PredictCpuElem>(
-    client: &cubecl::client::ComputeClient<R>,
+fn launch_default_raw<F: PredictCpuElem>(
+    client: &Client,
     model: &Model,
     data: &[F],
     num_row: usize,
@@ -414,11 +411,11 @@ fn launch_default_raw<R: Runtime, F: PredictCpuElem>(
 
     // Dispatch over the preset width T; the kernel is generic over (F, T).
     let mut out = match &model.variant {
-        ModelVariant::F32(p) => run_default_raw::<R, F, f32>(
+        ModelVariant::F32(p) => run_default_raw::<F, f32>(
             client, p, model.num_feature, data, num_row, num_target, max_num_class, &num_class,
             &base_scores, &target_id, &class_id, &average_factor,
         )?,
-        ModelVariant::F64(p) => run_default_raw::<R, F, f64>(
+        ModelVariant::F64(p) => run_default_raw::<F, f64>(
             client, p, model.num_feature, data, num_row, num_target, max_num_class, &num_class,
             &base_scores, &target_id, &class_id, &average_factor,
         )?,
@@ -433,8 +430,8 @@ fn launch_default_raw<R: Runtime, F: PredictCpuElem>(
 
 /// `T`-monomorphic upload + launch of `predict_default_raw`.
 #[allow(clippy::too_many_arguments)]
-fn run_default_raw<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
-    client: &cubecl::client::ComputeClient<R>,
+fn run_default_raw<F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
+    client: &Client,
     preset: &treelite_core::ModelPreset<T>,
     num_feature: i32,
     data: &[F],
@@ -452,7 +449,7 @@ fn run_default_raw<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytem
     // The default_raw broadcast leaf-vector loop reads up to
     // `num_target * max_num_class` cells from `[leaf_vector_begin, ...)`; pass
     // that span so validate_leaf_vectors rejects a span the kernel would overrun.
-    let forest = upload::upload_forest::<R, T>(
+    let forest = upload::upload_forest::<T>(
         client, preset, num_feature, num_row, data.len(), num_target, max_num_class, num_class,
         target_id, class_id,
     )?;
@@ -480,28 +477,28 @@ fn run_default_raw<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytem
     let cube_dim = CubeDim::new_1d(256);
     let cube_count = CubeCount::Static((num_row.div_ceil(256)).max(1) as u32, 1, 1);
 
-    kernels::default_raw::predict_default_raw::launch::<F, T, R>(
+    kernels::default_raw::predict_default_raw::launch::<F, T>(
         client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector.clone(), forest.num_leafvec_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector_begin.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector_end.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_leafvec_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_target.clone(), target_id.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_class.clone(), class_id.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_numclass.clone(), num_class.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_base.clone(), base_scores.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_avg.clone(), average_factor.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_in.clone(), data.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_out.clone(), zero_out.len()) },
+        unsafe { BufferArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector.clone(), forest.num_leafvec_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector_begin.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector_end.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_leafvec_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_target.clone(), target_id.len()) },
+        unsafe { BufferArg::from_raw_parts(h_class.clone(), class_id.len()) },
+        unsafe { BufferArg::from_raw_parts(h_numclass.clone(), num_class.len()) },
+        unsafe { BufferArg::from_raw_parts(h_base.clone(), base_scores.len()) },
+        unsafe { BufferArg::from_raw_parts(h_avg.clone(), average_factor.len()) },
+        unsafe { BufferArg::from_raw_parts(h_in.clone(), data.len()) },
+        unsafe { BufferArg::from_raw_parts(h_out.clone(), zero_out.len()) },
         num_row as u32,
         num_tree as u32,
         num_target as u32,
@@ -510,29 +507,31 @@ fn run_default_raw<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytem
         single_cell,
     );
 
-    let bytes = client.read_one_unchecked(h_out);
+    let bytes = client
+        .read_one(h_out)
+        .map_err(|e| CubeclError::Unsupported(format!("cubecl device read failed: {e}")))?;
     Ok(bytemuck::cast_slice::<u8, F>(&bytes).to_vec())
 }
 
 /// `LeafId` launch path: per-`(row, tree)` leaf node id, no postprocess.
-fn launch_leaf_id<R: Runtime, F: PredictCpuElem>(
-    client: &cubecl::client::ComputeClient<R>,
+fn launch_leaf_id<F: PredictCpuElem>(
+    client: &Client,
     model: &Model,
     data: &[F],
     num_row: usize,
 ) -> Result<Vec<F>, CubeclError> {
     match &model.variant {
         ModelVariant::F32(p) => {
-            run_leaf_id::<R, F, f32>(client, p, model.num_feature, data, num_row)
+            run_leaf_id::<F, f32>(client, p, model.num_feature, data, num_row)
         }
         ModelVariant::F64(p) => {
-            run_leaf_id::<R, F, f64>(client, p, model.num_feature, data, num_row)
+            run_leaf_id::<F, f64>(client, p, model.num_feature, data, num_row)
         }
     }
 }
 
-fn run_leaf_id<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
-    client: &cubecl::client::ComputeClient<R>,
+fn run_leaf_id<F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
+    client: &Client,
     preset: &treelite_core::ModelPreset<T>,
     num_feature: i32,
     data: &[F],
@@ -540,7 +539,7 @@ fn run_leaf_id<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytemuck:
 ) -> Result<Vec<F>, CubeclError> {
     // LeafId reads no leaf-vector elements (it returns the leaf node id), so the
     // broadcast span is 0; the begin<=end / end<=segment_len checks still apply.
-    let forest = upload::upload_forest::<R, T>(
+    let forest = upload::upload_forest::<T>(
         client, preset, num_feature, num_row, data.len(), 0, 0, &[], &[], &[],
     )?;
     let num_tree = preset.trees.len();
@@ -553,30 +552,32 @@ fn run_leaf_id<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytemuck:
     let cube_dim = CubeDim::new_1d(256);
     let cube_count = CubeCount::Static((num_row.div_ceil(256)).max(1) as u32, 1, 1);
 
-    kernels::leaf_id::predict_leaf_id::launch::<F, T, R>(
+    kernels::leaf_id::predict_leaf_id::launch::<F, T>(
         client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_in.clone(), data.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_out.clone(), zero_out.len()) },
+        unsafe { BufferArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_in.clone(), data.len()) },
+        unsafe { BufferArg::from_raw_parts(h_out.clone(), zero_out.len()) },
         num_row as u32,
         num_tree as u32,
         num_feature as u32,
     );
 
-    let bytes = client.read_one_unchecked(h_out);
+    let bytes = client
+        .read_one(h_out)
+        .map_err(|e| CubeclError::Unsupported(format!("cubecl device read failed: {e}")))?;
     Ok(bytemuck::cast_slice::<u8, F>(&bytes).to_vec())
 }
 
 /// `ScorePerTree` launch path: raw per-tree leaf data, no postprocess.
-fn launch_score_per_tree<R: Runtime, F: PredictCpuElem>(
-    client: &cubecl::client::ComputeClient<R>,
+fn launch_score_per_tree<F: PredictCpuElem>(
+    client: &Client,
     model: &Model,
     data: &[F],
     num_row: usize,
@@ -588,16 +589,16 @@ fn launch_score_per_tree<R: Runtime, F: PredictCpuElem>(
     let lvs = (a * b).max(1);
     match &model.variant {
         ModelVariant::F32(p) => {
-            run_score_per_tree::<R, F, f32>(client, p, model.num_feature, data, num_row, lvs)
+            run_score_per_tree::<F, f32>(client, p, model.num_feature, data, num_row, lvs)
         }
         ModelVariant::F64(p) => {
-            run_score_per_tree::<R, F, f64>(client, p, model.num_feature, data, num_row, lvs)
+            run_score_per_tree::<F, f64>(client, p, model.num_feature, data, num_row, lvs)
         }
     }
 }
 
-fn run_score_per_tree<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
-    client: &cubecl::client::ComputeClient<R>,
+fn run_score_per_tree<F: PredictCpuElem, T: Float + CubeElement + bytemuck::Pod + Copy>(
+    client: &Client,
     preset: &treelite_core::ModelPreset<T>,
     num_feature: i32,
     data: &[F],
@@ -607,7 +608,7 @@ fn run_score_per_tree<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + by
     // ScorePerTree reads `[leaf_vector_begin, leaf_vector_end)` per leaf (bounded
     // by the per-tree segment length, which the end<=segment_len check covers);
     // there is no (num_target, max_num_class) broadcast, so the broadcast span is 0.
-    let forest = upload::upload_forest::<R, T>(
+    let forest = upload::upload_forest::<T>(
         client, preset, num_feature, num_row, data.len(), 0, 0, &[], &[], &[],
     )?;
     let num_tree = preset.trees.len();
@@ -621,30 +622,32 @@ fn run_score_per_tree<R: Runtime, F: PredictCpuElem, T: Float + CubeElement + by
     let cube_dim = CubeDim::new_1d(256);
     let cube_count = CubeCount::Static((num_row.div_ceil(256)).max(1) as u32, 1, 1);
 
-    kernels::score_per_tree::predict_score_per_tree::launch::<F, T, R>(
+    kernels::score_per_tree::predict_score_per_tree::launch::<F, T>(
         client,
         cube_count,
         cube_dim,
-        unsafe { ArrayArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector.clone(), forest.num_leafvec_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector_begin.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.leaf_vector_end.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
-        unsafe { ArrayArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_leafvec_off.clone(), num_tree + 1) },
-        unsafe { ArrayArg::from_raw_parts(h_in.clone(), data.len()) },
-        unsafe { ArrayArg::from_raw_parts(h_out.clone(), zero_out.len()) },
+        unsafe { BufferArg::from_raw_parts(forest.cleft.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.cright.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.split_index.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.threshold.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_value.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector.clone(), forest.num_leafvec_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector_begin.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.leaf_vector_end.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(forest.default_left.clone(), forest.num_nodes_total) },
+        unsafe { BufferArg::from_raw_parts(h_node_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_leafvec_off.clone(), num_tree + 1) },
+        unsafe { BufferArg::from_raw_parts(h_in.clone(), data.len()) },
+        unsafe { BufferArg::from_raw_parts(h_out.clone(), zero_out.len()) },
         num_row as u32,
         num_tree as u32,
         lvs as u32,
         num_feature as u32,
     );
 
-    let bytes = client.read_one_unchecked(h_out);
+    let bytes = client
+        .read_one(h_out)
+        .map_err(|e| CubeclError::Unsupported(format!("cubecl device read failed: {e}")))?;
     Ok(bytemuck::cast_slice::<u8, F>(&bytes).to_vec())
 }
 
